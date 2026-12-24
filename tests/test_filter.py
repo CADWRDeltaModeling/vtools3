@@ -21,6 +21,8 @@ from vtools.functions.filter import (
     cosine_lanczos,
     ts_gaussian_filter,
     lowpass_cosine_lanczos_filter_coef,
+    pl33,
+    pl66,
 )
 
 # Fixture for common filtering parameters.
@@ -139,6 +141,19 @@ def test_godin_15min():
     assert np.isclose(npout[1284], 1.041451845)
     assert_array_almost_equal(npout[1344:1456], [1.] * 112, decimal=12)
     assert np.all(np.isnan(npout[1456:1600]))
+
+def test_godin_series_blanks_ends_like_dataframe():
+    """A Series input gets NaN within one half-width of the ends, as a DataFrame does."""
+    idx = pd.date_range("1990-02-03", periods=1600, freq="15min")
+    data = np.ones(1600)
+    data[700] = np.nan
+    out_s = godin(pd.Series(data, index=idx)).to_numpy().ravel()
+    out_df = godin(pd.DataFrame({"x": data}, index=idx)).to_numpy().ravel()
+    np.testing.assert_array_equal(np.isnan(out_s), np.isnan(out_df))
+    assert np.all(np.isnan(out_s[:144])) and np.all(np.isnan(out_s[-144:]))
+    assert_array_almost_equal(out_s[144:556], 1.0, decimal=12)
+    assert np.all(np.isnan(out_s[556:845]))
+
 
 def test_godin_2d():
     """Test Godin filter on a 2-dimensional dataset."""
@@ -301,6 +316,70 @@ def test_gaussian_filter():
     for order in range(4):
         filtered = ts_gaussian_filter(ts, sigma, order=order)
         assert filtered is not None
+
+
+def _pl_amplitude(filt, interval, periods_h, **kwargs):
+    """Return the filter amplitude response at periods_h from a unit impulse."""
+    n = 1201 if interval == "1h" else 4801
+    impulse = np.zeros(n)
+    impulse[n // 2] = 1.0
+    ts = pd.Series(impulse, index=pd.date_range("2000-01-01", periods=n, freq=interval))
+    w = filt(ts, **kwargs).fillna(0.0).to_numpy()
+    dt_h = pd.Timedelta(interval) / pd.Timedelta("1h")
+    k = np.arange(n) - n // 2
+    return np.array([np.sum(w * np.cos(2 * np.pi * dt_h / p * k)) for p in periods_h])
+
+
+@pytest.mark.parametrize(
+    "filt,nweights,amp_24_39,amp_12_5,passband_tol",
+    # Table 3 of WHOI TR 85-35 (PL64 is the 129-weight relative of PL66)
+    # PL33's short truncation overshoots ~7% at 70-100h (WHOI TR 85-35, Fig. 7)
+    [(pl33, 67, 0.05299, 0.00544, 0.08), (pl66, 135, 0.03582, 0.00002, 0.01)],
+)
+def test_pl_frequency_response(filt, nweights, amp_24_39, amp_12_5, passband_tol):
+    """PL33/PL66 hourly response reproduces the published characteristics."""
+    from scipy.optimize import brentq
+
+    impulse_resp = _pl_amplitude(filt, "1h", [24.39, 12.5])
+    assert_array_almost_equal(np.abs(impulse_resp), [amp_24_39, amp_12_5], decimal=3)
+
+    resp = lambda p: _pl_amplitude(filt, "1h", [p])[0]
+    assert abs(brentq(lambda p: resp(p) - 0.5, 25, 45) - 33.0) < 0.5  # half amplitude
+    assert abs(brentq(lambda p: resp(p) ** 2 - 0.5, 25, 60) - 38.0) < 0.5  # half power
+    # Pass band is T > 2*33.3h, stop band T < 2*33.3h/3
+    assert np.all(np.abs(_pl_amplitude(filt, "1h", [70, 100, 300, 1e5]) - 1) < passband_tol)
+    assert np.all(np.abs(_pl_amplitude(filt, "1h", [6, 12.42, 21.5, 23.93])) < 0.06)
+
+    n = 1201
+    impulse = np.zeros(n)
+    impulse[n // 2] = 1.0
+    ts = pd.Series(impulse, index=pd.date_range("2000-01-01", periods=n, freq="1h"))
+    assert np.count_nonzero(filt(ts).fillna(0.0)) == nweights
+
+
+@pytest.mark.parametrize("filt", [pl33, pl66])
+def test_pl_frequency_response_independent_of_dt(filt):
+    """A 15min series has the same response in hours as an hourly series."""
+    periods = [12.42, 23.93, 25.82, 33.33, 38.0, 48.0, 100.0]
+    assert_array_almost_equal(
+        _pl_amplitude(filt, "15min", periods), _pl_amplitude(filt, "1h", periods), decimal=2
+    )
+
+
+def test_pl_edges_and_columns():
+    """PL filters NaN the edges, pass constants and filter DataFrame columns."""
+    n = 500
+    idx = pd.date_range("2000-01-01", periods=n, freq="1h")
+    df = pd.DataFrame({"a": np.ones(n), "b": 2.0 * np.ones(n)}, index=idx)
+    out = pl66(df)
+    assert isinstance(out, pd.DataFrame)
+    assert out.iloc[:67].isna().all().all() and out.iloc[-67:].isna().all().all()
+    assert_array_almost_equal(out.iloc[67:-67].to_numpy(), df.iloc[67:-67].to_numpy())
+    with pytest.raises(ValueError):
+        pl33(df.iloc[:60])
+    with pytest.raises(ValueError):
+        pl33(df, cutoff_period="3h")
+
 
 if __name__ == "__main__":
     pytest.main([__file__])

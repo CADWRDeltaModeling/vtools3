@@ -18,6 +18,9 @@ __all__ = [
     "ts_gaussian_filter",
     "lowpass_lanczos_filter_coef",
     "lanczos",
+    "pl33",
+    "pl66",
+    "lowpass_pl_filter_coef",
 ]
 
 
@@ -579,6 +582,165 @@ def butterworth(ts, cutoff_period=None, cutoff_frequency=None, order=4):
     return out
 
 
+#: Default PL half-amplitude period. WHOI TR 85-35 (Table 3) generates the
+#: PL33 and PL64 weights with fq = 0.03 cph, i.e. 1/0.03 h = 33h20min. The
+#: sea-mat ``pl33tn.m``/``pl66tn.m`` scripts round this to T = 33 h.
+PL_DEFAULT_PERIOD = "33h20min"
+
+
+def lowpass_pl_filter_coef(cf, m, normalize=True):
+    """Return the convolution coefficients of a PL (piecewise parabolic-linear) low-pass filter.
+
+    The weights are the analytic inverse transform of the Flagg and Beardsley
+    PL transfer function, which is 1 below ``fq/2``, 0 above ``3*fq/2`` and
+    passes through 0.5 at ``fq``, where ``fq = cf/2`` cycles per sample
+    (Rosenfeld 1983; Limeburner 1985, WHOI TR 85-35, Table 3):
+
+    .. math::
+
+        w_j = \\frac{2\\sin(2\\pi f_q j) - \\sin(\\pi f_q j) - \\sin(3\\pi f_q j)}
+                    {f_q^2 \\pi^3 j^3}, \\qquad w_0 = 2 f_q
+
+    Parameters
+    ----------
+    cf : float
+        Half-amplitude frequency expressed as a ratio of the Nyquist
+        frequency, ``2*dt/T`` for half-amplitude period ``T``.
+    m : int
+        Number of weights on each side of the central weight.
+    normalize : bool, optional
+        Whether to normalize the coefficients so they sum to 1.
+
+    Returns
+    -------
+    res : np.ndarray
+        Symmetric coefficients, length ``2*m + 1``.
+    """
+    key = ("pl", cf, m, normalize)
+    if key in _cached_filt_info:
+        return _cached_filt_info[key]
+    fq = 0.5 * cf
+    t = np.pi * np.arange(1, m + 1, dtype="d")
+    wts = (
+        2.0 * np.sin(2.0 * fq * t) - np.sin(fq * t) - np.sin(3.0 * fq * t)
+    ) / (fq * fq * t**3)
+    res = np.concatenate((wts[::-1], [2.0 * fq], wts))
+    if normalize:
+        res /= res.sum()
+    _cached_filt_info[key] = res
+    return res
+
+
+def _pl_impl(ts, cutoff_period, half_widths):
+    """Apply a PL filter truncated at ``half_widths`` half-amplitude periods."""
+    freq = ts.index.freq
+    if freq is None:
+        raise ValueError("Time series has no frequency attribute")
+    ratio = _fixed_timedelta(cutoff_period) / _fixed_timedelta(freq)  # T/dt
+    if ratio <= 3.0:
+        raise ValueError(
+            "cutoff_period must exceed three time steps so the PL stop band "
+            "(periods below 2*T/3) lies below the Nyquist frequency"
+        )
+    # floor for PL33 and round for PL66 follow pl33tn.m and pl66tn.m
+    m = int(np.floor(ratio)) if half_widths == 1 else int(round(half_widths * ratio))
+    coefs = lowpass_pl_filter_coef(2.0 / ratio, m)
+
+    data = np.asarray(ts.values, dtype="d")
+    if data.shape[0] < 2 * m + 1:
+        raise ValueError(
+            f"Time series has {data.shape[0]} samples, fewer than the "
+            f"{2 * m + 1} filter weights"
+        )
+    data2d = data.reshape(data.shape[0], -1)
+    out2d = np.full_like(data2d, np.nan)
+    for icol in range(data2d.shape[1]):
+        out2d[m:-m, icol] = np.convolve(data2d[:, icol], coefs, mode="valid")
+
+    out = ts.copy(deep=True)
+    out[:] = out2d.reshape(data.shape)
+    return out
+
+
+def pl33(ts, cutoff_period=PL_DEFAULT_PERIOD):
+    """Low-pass a regular time series with the PL33 tidal filter.
+
+    PL33 is the Flagg and Beardsley PL filter truncated at one half-amplitude
+    period (67 hourly weights by default) as described in WHOI TR 85-35
+    (Limeburner, 1985, p. 21). Its half-amplitude period is about 33 h and its
+    half-power period about 38 h. Unlike :func:`vtools.functions.filter.cosine_lanczos`,
+    the filter is applied once (not forward and backward), so the response
+    is that of the weights, not its square.
+
+    Parameters
+    ----------
+    ts : :class:`DataFrame <pandas:pandas.DataFrame>` or :class:`Series <pandas:pandas.Series>`
+        Regular time series (``ts.index.freq`` set).
+    cutoff_period : str or :class:`Timedelta <pandas:pandas.Timedelta>`, optional
+        Half-amplitude period ``T`` of the transfer function. The default,
+        ``"33h20min"``, is the published ``fq = 0.03`` cph. Use ``"33h"`` to
+        reproduce sea-mat ``pl33tn.m``. The filter keeps ``floor(T/dt)`` weights
+        on each side of the center, so weights scale with the time step.
+
+    Returns
+    -------
+    result : same type as ``ts``
+        Filtered series with the same index. Values within one filter
+        half-width of the ends, or of any NaN, are NaN.
+
+    Raises
+    ------
+    ValueError
+        If ``ts`` is not regular, ``cutoff_period`` is not more than three time
+        steps, or ``ts`` is shorter than the filter.
+
+    References
+    ----------
+    .. [1] Limeburner, R. (ed.), 1985: CODE-2: Moored array and large-scale
+       data report. WHOI Tech. Rep. 85-35, Table 3.
+    .. [2] Flagg, C. N., J. A. Vermersch and R. C. Beardsley, 1976: 1974
+       M.I.T. New England shelf dynamics experiment (March, 1974) data
+       report, Part II: The moored array. M.I.T. Rep. 76-1.
+    """
+    return _pl_impl(ts, cutoff_period, 1)
+
+
+def pl66(ts, cutoff_period=PL_DEFAULT_PERIOD):
+    """Low-pass a regular time series with the PL66 tidal filter.
+
+    PL66 uses the same transfer function as
+    :func:`vtools.functions.filter.pl33` but keeps weights out to two
+    half-amplitude periods (135 hourly weights by default, through the fourth
+    zero crossing), as in sea-mat ``pl66tn.m``. It is the longer relative of
+    WHOI's PL64 (129 weights), with practically the same response: much less
+    semidiurnal leakage than PL33 and somewhat less diurnal leakage. The
+    filter is applied once.
+
+    Parameters
+    ----------
+    ts : :class:`DataFrame <pandas:pandas.DataFrame>` or :class:`Series <pandas:pandas.Series>`
+        Regular time series (``ts.index.freq`` set).
+    cutoff_period : str or :class:`Timedelta <pandas:pandas.Timedelta>`, optional
+        Half-amplitude period ``T``. The default, ``"33h20min"``, is the
+        published ``fq = 0.03`` cph. Use ``"33h"`` to reproduce sea-mat
+        ``pl66tn.m``. The filter keeps ``round(2*T/dt)`` weights on each side of
+        the center.
+
+    Returns
+    -------
+    result : same type as ``ts``
+        Filtered series with the same index. Values within one filter
+        half-width of the ends, or of any NaN, are NaN.
+
+    Raises
+    ------
+    ValueError
+        If ``ts`` is not regular, ``cutoff_period`` is not more than three time
+        steps, or ``ts`` is shorter than the filter.
+    """
+    return _pl_impl(ts, cutoff_period, 2)
+
+
 def generate_godin_fir(freq):
     """
     generate godin filter impulse response for given freq
@@ -621,7 +783,8 @@ def godin(ts):
     Returns
     -------
     result : :class:`DataFrame <pandas:pandas.DataFrame>`
-        A new regular time series with the same interval of ts.
+        A new regular time series with the same interval of ts. Values within
+        one filter half-width (about 36 h) of the ends, or of any NaN, are NaN.
 
     Raises
     ------
@@ -641,13 +804,17 @@ def godin(ts):
     nhalffilt = nfilt // 2
     # if not (len(ts.columns) == 1):
     #    raise NotImplementedError("Godin Filter not functional for multivariate series yet")
+    nts = len(ts)
     if hasattr(ts, "columns"):
         dfg = ts.apply(np.convolve, axis=0, v=godin_ir, mode="same")
         dfg.columns = ts.columns
         dfg.iloc[0:nhalffilt, :] = np.nan
-        dfg.iloc[-nhalffilt:, :] = np.nan
+        dfg.iloc[nts - nhalffilt :, :] = np.nan
     else:  # Assume series
-        outdata = np.convolve(ts.to_numpy(), v=godin_ir, mode="same")
+        outdata = np.convolve(ts.to_numpy(dtype="d"), v=godin_ir, mode="same")
+        # convolve "same" zero-pads, so values within a half-width of the ends are invalid
+        outdata[0:nhalffilt] = np.nan
+        outdata[nts - nhalffilt :] = np.nan
         dfg = pd.DataFrame(data=outdata, index=ts.index)
     return dfg
 
