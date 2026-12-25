@@ -36,6 +36,7 @@ from vtools.functions.filter import *
 from vtools.functions.error_detect import *
 from vtools.functions.merge import *
 from vtools.functions.interpolate import *
+from vtools.functions.lunar_bridge import *
 from vtools.functions.lag_cross_correlation import *
 from vtools.functions.envelope import *
 from vtools.functions.neighbor_fill import fill_from_neighbor,dfm_pack_params,save_dfm_params,load_dfm_params
